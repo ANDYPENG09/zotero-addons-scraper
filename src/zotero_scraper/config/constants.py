@@ -1,7 +1,5 @@
 """Constants and API endpoints for the Zotero addons scraper."""
 
-from urllib.parse import quote
-
 
 class GitHubAPI:
     """GitHub API endpoints."""
@@ -86,14 +84,14 @@ class ZoteroApp:
     """Zotero application constants."""
 
     APP_ID = "zotero@chnm.gmu.edu"
-    SUPPORTED_VERSIONS = ("6", "7")
+    SUPPORTED_VERSIONS = ("6", "7", "8", "9", "10", "11")
 
     @staticmethod
     def check_version(target_version: str) -> str:
         """Get Zotero version check string.
 
         Args:
-            target_version: Target Zotero version ("6" or "7").
+            target_version: Target major version in the generated catalog.
 
         Returns:
             Version check string (e.g., "6.*" or "7.*").

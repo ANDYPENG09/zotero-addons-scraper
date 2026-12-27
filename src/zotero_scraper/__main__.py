@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .cache.release_cache import ReleaseCache
 from .config.settings import ScraperConfig
+from .config.tags import input_repos, valid_repo
 from .services.cache_builder import ReleaseCacheBuilder
 from .services.cache_scraper import CacheScraper
 from .utils.logging import setup_logging
@@ -18,12 +19,13 @@ def parse_args() -> argparse.Namespace:
     )
 
     # Mode options
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--build-cache-only",
         action="store_true",
         help="Only build/update release cache, don't generate output",
     )
-    parser.add_argument(
+    modes.add_argument(
         "--skip-build-cache",
         action="store_true",
         help="Skip building cache, only generate output from existing cache",
@@ -144,12 +146,24 @@ def main() -> int:
     logger = logging.getLogger("zotero_scraper")
 
     # Validate arguments
-    if args.create_release and not args.github_repository:
-        logger.error("--github_repository is required when --create_release is True")
+    if not Path(args.input).is_dir():
+        logger.error("Input directory not found: %s", args.input)
+        return 1
+    if args.parallel and args.max_workers < 1:
+        logger.error("--max-workers must be positive")
+        return 1
+    publish = args.create_release and not args.build_cache_only
+    if publish and not valid_repo(args.github_repository or ""):
+        logger.error("--github_repository must be owner/repo for publishing")
         return 1
 
     # Create configuration
     config = ScraperConfig.from_args(args)
+    try:
+        repos = input_repos(config.input_dir)
+    except (OSError, ValueError) as exc:
+        logger.error("Invalid add-on input: %s", exc)
+        return 1
 
     # Ensure directories exist
     config.cache.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -170,11 +184,13 @@ def main() -> int:
 
         if args.parallel:
             stats = builder.build_cache_parallel(
+                repos=repos,
                 full_rebuild=args.full_rebuild,
                 max_workers=args.max_workers,
             )
         else:
             stats = builder.build_cache(
+                repos=repos,
                 full_rebuild=args.full_rebuild,
             )
 
@@ -184,7 +200,7 @@ def main() -> int:
             logger.info("Done! (build-cache-only mode)")
             return 0
     else:
-        if not release_cache_dir.exists():
+        if not release_cache_dir.is_dir():
             logger.error(
                 f"Release cache directory not found: {release_cache_dir}. "
                 "Cannot use --skip-build-cache without existing cache."
@@ -200,13 +216,18 @@ def main() -> int:
     if config.github.token:
         scraper.github.get_rate_limit()
 
-    addon_infos = scraper.scrape_all()
+    addon_infos = scraper.scrape_all(repos)
     logger.info(f"Generated info for {len(addon_infos)} addons")
 
     # Step 3: Publish to GitHub release (if requested)
-    if args.create_release and args.github_repository:
+    if publish:
+        if not addon_infos:
+            logger.error("Refusing to publish an empty add-on catalog")
+            return 1
         logger.info("Step 3: Publishing to GitHub release...")
-        scraper.publisher.publish(config.output_file)
+        if not scraper.publisher.publish(config.output_file):
+            logger.error("Publishing failed")
+            return 1
         scraper.publisher.cleanup_caches(keep_count=1)
     else:
         logger.info("Step 3: Skipped (--create_release is False or no repository)")

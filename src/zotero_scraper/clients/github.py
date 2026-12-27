@@ -1,13 +1,13 @@
 """GitHub API client."""
 
+import re
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ..config.constants import GitHubAPI
 from ..config.settings import GitHubConfig
-from ..exceptions import GitHubError
 from ..utils.logging import get_logger
 from .base import BaseHTTPClient
 
@@ -328,7 +328,7 @@ class GitHubClient(BaseHTTPClient):
         """Check if an issue with given ID already exists."""
         url = GitHubAPI.issues(owner, repo)
         try:
-            since = (datetime.now(UTC) - timedelta(days=10)).isoformat() + "Z"
+            since = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
             response = self.get(
                 url,
                 headers=self._headers,
@@ -336,7 +336,7 @@ class GitHubClient(BaseHTTPClient):
             )
             issues = response.json()
             return any(
-                issue.get("body", "").endswith(f"----{check_id}")
+                (issue.get("body") or "").endswith(f"----{check_id}")
                 for issue in issues
             )
         except Exception:
@@ -344,34 +344,42 @@ class GitHubClient(BaseHTTPClient):
 
     def delete_old_releases(
         self, owner: str, repo: str, keep_count: int = 2
-    ) -> None:
-        """Delete old releases, keeping the most recent ones.
+    ) -> set[str]:
+        """Prune generated snapshots and return only successfully removed tags.
 
         Args:
             owner: Repository owner.
             repo: Repository name.
             keep_count: Number of releases to keep.
         """
+        removed: set[str] = set()
         url = GitHubAPI.releases(owner, repo)
         try:
             response = self.get(
                 url, headers=self._headers, params={"per_page": 100}
             )
-            releases = response.json()
-            if len(releases) <= keep_count:
-                return
-
-            # Sort by tag_name descending
-            releases.sort(key=lambda r: r.get("tag_name", ""), reverse=True)
+            # Never include manually named releases or drafts in retention.
+            releases = [
+                r
+                for r in response.json()
+                if not r.get("draft")
+                and not r.get("prerelease")
+                and re.fullmatch(r"[0-9]{10}", r.get("tag_name") or "")
+                and r.get("name") == r["tag_name"]
+                and (r.get("body") or "").endswith("publish addon_infos.json")
+                and any(a.get("name") == "addon_infos.json" for a in r.get("assets", []))
+            ]
+            releases.sort(key=lambda r: r["tag_name"], reverse=True)
 
             for release in releases[keep_count:]:
                 release_id = release.get("id")
-                tag = release.get("tag_name")
+                tag = release["tag_name"]
                 if release_id:
                     delete_url = f"{url}/{release_id}"
                     try:
                         resp = self.delete(delete_url, headers=self._headers)
                         if resp.status_code == 204:
+                            removed.add(tag)
                             logger.info(f"Deleted release: {tag}")
                         else:
                             logger.warning(
@@ -381,9 +389,15 @@ class GitHubClient(BaseHTTPClient):
                         logger.warning(f"Failed to delete release {tag}: {e}")
         except Exception as e:
             logger.error(f"Delete old releases failed: {e}")
+        return removed
 
     def delete_old_tags(
-        self, owner: str, repo: str, keep_count: int = 2
+        self,
+        owner: str,
+        repo: str,
+        keep_count: int = 2,
+        *,
+        eligible: Optional[set[str]] = None,
     ) -> None:
         """Delete old timestamp-based tags.
 
@@ -391,6 +405,7 @@ class GitHubClient(BaseHTTPClient):
             owner: Repository owner.
             repo: Repository name.
             keep_count: Number of tags to keep.
+            eligible: If supplied, limit removal to these release tags.
         """
         url = GitHubAPI.tags(owner, repo)
         try:
@@ -404,6 +419,8 @@ class GitHubClient(BaseHTTPClient):
 
             for tag in tags[keep_count:]:
                 ref = tag.get("ref", "").replace("refs/tags/", "")
+                if eligible is not None and ref not in eligible:
+                    continue
                 # Only delete timestamp tags (numeric, >= 10 digits)
                 if len(ref) < 10:
                     continue

@@ -2,14 +2,15 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 from typing import Any, Optional
 
 from ..cache.release_cache import CachedRelease, ReleaseCache
 from ..clients.github import GitHubClient
-from ..config.constants import XPIProxy
+from ..config.constants import XPIProxy, ZoteroApp
 from ..config.settings import ScraperConfig
+from ..config.tags import input_repos
 from ..models.addon import AddonInfo, AddonRelease, Author, XpiDownloadUrls
+from ..utils.files import save_json
 from ..utils.logging import get_logger
 from .fallback import FallbackService
 from .publisher import PublisherService
@@ -17,7 +18,7 @@ from .publisher import PublisherService
 logger = get_logger("services.cache_scraper")
 
 # Target Zotero versions to generate releases for
-TARGET_ZOTERO_VERSIONS = ["11", "10", "9", "8", "7", "6"]
+TARGET_ZOTERO_VERSIONS = list(reversed(ZoteroApp.SUPPORTED_VERSIONS))
 
 
 class CacheScraper:
@@ -40,13 +41,14 @@ class CacheScraper:
         self.fallback = FallbackService()
         self.publisher = PublisherService(self.github, config.github)
 
-    def scrape_all(self) -> list[dict[str, Any]]:
+    def scrape_all(self, repos: Optional[list[str]] = None) -> list[dict[str, Any]]:
         """Generate addon information from cache.
 
         Returns:
             List of addon info dictionaries.
         """
-        repos = self._load_repos_from_input()
+        if repos is None:
+            repos = input_repos(self.config.input_dir)
         logger.info(f"Generating addon info for {len(repos)} repositories")
 
         addon_infos: list[AddonInfo] = []
@@ -74,35 +76,16 @@ class CacheScraper:
 
         # Sort: recommended first, then by stars (descending)
         result.sort(
-            key=lambda x: (not x.get("recommended", False), -(x.get("stars") or 0))
+            key=lambda x: (
+                not x.get("recommended", False), -(x.get("stars") or 0), x["repo"]
+            )
         )
 
         # Save output
-        self._save_output(result)
+        if result or not self.config.create_release:
+            self._save_output(result)
 
         return result
-
-    def _load_repos_from_input(self) -> list[str]:
-        """Load repository list from input directory.
-
-        Reads repo names from filenames in format: owner@repo
-        Converts to owner/repo format.
-        """
-        repos = []
-
-        if not self.config.input_dir.exists():
-            logger.error(f"Input directory not found: {self.config.input_dir}")
-            return repos
-
-        for config_file in self.config.input_dir.iterdir():
-            if config_file.is_file():
-                # Parse repo from filename: owner@repo -> owner/repo
-                filename = config_file.name
-                if "@" in filename:
-                    repo = filename.replace("@", "/")
-                    repos.append(repo)
-
-        return repos
 
     def _load_repo_config(self, repo: str) -> dict:
         """Load metadata for a repository from its input file.
@@ -232,9 +215,6 @@ class CacheScraper:
 
     def _save_output(self, data: list[dict[str, Any]]) -> None:
         """Save output to file."""
-        self.config.output_file.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(self.config.output_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
+        save_json(self.config.output_file, data)
 
         logger.info(f"Saved {len(data)} addons to {self.config.output_file}")

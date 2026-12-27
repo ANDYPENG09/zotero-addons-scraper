@@ -1,6 +1,6 @@
 """XPI detail model."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 from ..utils.logging import get_logger
@@ -49,8 +49,10 @@ class XpiDetail:
         # Update version range (take the widest range)
         min_ver = details.get("min_version")
         max_ver = details.get("max_version")
-        if min_ver and max_ver:
-            self._update_version_range(min_ver, max_ver)
+        if min_ver or max_ver:
+            self._update_version_range(
+                min_ver or self.min_version, max_ver or self.max_version
+            )
 
     def _update_version_range(self, min_ver: str, max_ver: str) -> None:
         """Update version range to include the new range.
@@ -63,14 +65,18 @@ class XpiDetail:
         """
         # For min_version, take the smaller one
         min_normalized = min_ver.replace("*", "0")
-        existing_min_normalized = self.min_version.replace("*", "999")
-        if compare_versions(min_normalized, existing_min_normalized) <= 0:
+        existing_min_normalized = self.min_version.replace("*", "0")
+        if self.min_version == "*" or compare_versions(
+            min_normalized, existing_min_normalized
+        ) <= 0:
             self.min_version = min_ver
 
         # For max_version, take the larger one
         max_normalized = max_ver.replace("*", "999")
-        existing_max_normalized = self.max_version.replace("*", "0")
-        if compare_versions(max_normalized, existing_max_normalized) >= 0:
+        existing_max_normalized = self.max_version.replace("*", "999")
+        if self.max_version == "*" or compare_versions(
+            max_normalized, existing_max_normalized
+        ) >= 0:
             self.max_version = max_ver
 
     def check_compatible(self, version: str) -> bool:

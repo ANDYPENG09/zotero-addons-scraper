@@ -1,11 +1,17 @@
 """Unit tests for addon tag review."""
 
+import sys
 from pathlib import Path
+
+import pytest
 
 from zotero_scraper.tag_review import (
     AddonConfigEntry,
     AddonTagReviewer,
+    TagSuggestion,
     _parse_json_object,
+    main,
+    render_summary,
 )
 
 
@@ -96,3 +102,57 @@ def test_parse_json_object_allows_fenced_model_output():
     )
 
     assert parsed["tags"] == ["ai"]
+
+
+@pytest.mark.parametrize("name", ["owner@..", "@repo", "owner@", "a@b@c", "a@b?x"])
+def test_invalid_filename_rejected(name):
+    assert not AddonTagReviewer().review_text(Path(name), "").ok
+
+
+def test_non_string_tags_fail_cli_and_write_summary(tmp_path, monkeypatch):
+    path = write_addon_file(tmp_path / "owner@repo", '{"tags":[{"notes":1}]}')
+    summary = tmp_path / "summary.md"
+    monkeypatch.setattr(sys, "argv", [
+        "tag_review", "--files", str(path), "--summary-file", str(summary),
+    ])
+    assert main() == 1
+    text = summary.read_text()
+    assert "All tags must be strings" in text and "failed" in text
+
+
+def test_review_summary_escapes_untrusted_values_and_keeps_rows_together():
+    reviewer = AddonTagReviewer()
+    invalid = reviewer.review_text(Path("a@b"), '{"tags":["x|y\\n@name"]}')
+    valid = reviewer.review_text(Path("c@d"), '{"tags":["reader"]}')
+    suggestion = TagSuggestion(
+        valid.path, valid.repo, ["reader"], "high", "[link](ignored)\r\n<b>@name"
+    )
+    text = render_summary([invalid, valid], [suggestion])
+    assert "@name" not in text and "<b>" not in text and "[link]" not in text
+    assert "x\\|y" in text
+    assert text.index("| `c@d` | ok") < text.index("Unknown tags")
+
+
+def test_pr_invalid_file_skips_readme_and_model(tmp_path, monkeypatch, requests_mock):
+    files = "https://api.github.com/repos/example/catalog/pulls/1/files"
+    raw = "https://fixtures.invalid/changed"
+    requests_mock.get(files, [
+        {"json": [
+            {"filename": "addons/owner@unavailable", "status": "added"},
+            {"filename": "addons/owner@repo", "status": "added", "raw_url": raw},
+        ]},
+        {"json": []},
+    ])
+    requests_mock.get(raw, text='{"tags":[1]}')
+    monkeypatch.setattr(sys, "argv", [
+        "tag_review", "--pr-number", "1", "--repository", "example/catalog",
+        "--github-token", "fixture", "--github-api-url", "https://api.github.com",
+        "--ai-review", "--model-base-url", "https://model.invalid",
+        "--model-api-key", "fixture", "--model-name", "fixture",
+        "--summary-file", str(tmp_path / "summary.md"),
+    ])
+    assert main() == 1
+    assert "Could not read addon config" in (tmp_path / "summary.md").read_text()
+    assert len(requests_mock.request_history) == 3
+    assert requests_mock.last_request.url == raw
+    assert "Authorization" not in requests_mock.last_request.headers

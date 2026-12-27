@@ -1,19 +1,17 @@
 """Service for building and updating release cache."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 from typing import Any, Optional
-
-import requests
 
 from ..cache.release_cache import CachedRelease, ReleaseCache
 from ..clients.downloader import XPIDownloader
-from ..clients.github import GitHubClient, ReleaseAsset
+from ..clients.github import GitHubClient
 from ..config.constants import ContentTypes
 from ..config.settings import ScraperConfig
+from ..config.tags import input_repos
 from ..parsers.xpi_parser import XPIParser
 from ..utils.logging import get_logger
-from ..utils.version import compare_versions
+from .updates import find_update
 
 logger = get_logger("services.cache_builder")
 
@@ -55,7 +53,7 @@ class ReleaseCacheBuilder:
             Statistics about the build process.
         """
         if repos is None:
-            repos = self._load_repos_from_input()
+            repos = input_repos(self.config.input_dir)
 
         logger.info(f"Building cache for {len(repos)} repositories")
 
@@ -114,7 +112,7 @@ class ReleaseCacheBuilder:
             Statistics about the build process.
         """
         if repos is None:
-            repos = self._load_repos_from_input()
+            repos = input_repos(self.config.input_dir)
 
         logger.info(f"Building cache for {len(repos)} repos with {max_workers} workers")
 
@@ -160,28 +158,6 @@ class ReleaseCacheBuilder:
 
         return stats
 
-    def _load_repos_from_input(self) -> list[str]:
-        """Load repository list from input directory.
-
-        Reads repo names from filenames in format: owner@repo
-        Converts to owner/repo format.
-        """
-        repos = []
-
-        if not self.config.input_dir.exists():
-            logger.error(f"Input directory not found: {self.config.input_dir}")
-            return repos
-
-        for config_file in self.config.input_dir.iterdir():
-            if config_file.is_file():
-                # Parse repo from filename: owner@repo -> owner/repo
-                filename = config_file.name
-                if "@" in filename:
-                    repo = filename.replace("@", "/")
-                    repos.append(repo)
-
-        return repos
-
     def _process_repo(
         self,
         repo: str,
@@ -210,53 +186,38 @@ class ReleaseCacheBuilder:
             logger.warning(f"No releases found for {repo}")
             return {"new_releases": 0}
 
-        # Get current tags from GitHub (first page only, so don't delete old cached releases)
-        current_tags = {r.get("tag_name") for r in releases if r.get("tag_name")}
-
-        # Get tags to process
-        if full_rebuild:
-            tags_to_process = list(current_tags)
-        else:
-            tags_to_process = self.cache.get_unchecked_tags(repo, list(current_tags))
-
-        if max_releases:
-            tags_to_process = tags_to_process[:max_releases]
-
-        if not tags_to_process:
-            logger.debug(f"{repo}: No new releases to process")
-            # Check latest release's update_url for updates
-            update_found = self._check_latest_release_update_url(repo)
-            if update_found:
-                self.cache.update_repo_checked_time(repo)
-            return {"new_releases": 0, "update_url_updated": update_found}
-
-        logger.info(f"{repo}: Processing {len(tags_to_process)} new releases")
-
-        # Process each new release
+        # The API returns one page. Keep older entries and process the page in
+        # order, including XPIs attached or replaced after the tag was cached.
+        previous = {
+            entry.tag: entry for entry in self.cache.get_repo_cache(repo).checked_releases
+        }
         new_count = 0
+        processed = 0
         for release_data in releases:
+            if max_releases is not None and processed >= max_releases:
+                break
             tag = release_data.get("tag_name")
-            if tag not in tags_to_process:
+            if not tag or release_data.get("draft"):
                 continue
 
-            cached = self._parse_release(repo, release_data)
-            if cached:
-                self.cache.add_release(repo, cached)
-                new_count += 1
-                logger.debug(f"{repo}@{tag}: Parsed successfully")
-            else:
-                # Still add to cache with parse_success=False to avoid re-parsing
-                cached = CachedRelease(
-                    tag=tag,
-                    published_at=release_data.get("published_at", ""),
-                    xpi_asset_id=0,
-                    xpi_name="",
-                    xpi_download_url="",
-                    parse_success=False,
-                    parse_error="No XPI found or parse failed",
+            old = previous.get(tag)
+            asset = self._find_xpi_asset(release_data.get("assets", []))
+            if old and not full_rebuild and (
+                not asset or (
+                    old.xpi_asset_id == asset.get("id", 0)
+                    and old.parse_error != "Download failed"
                 )
-                self.cache.add_release(repo, cached)
-                logger.debug(f"{repo}@{tag}: Parse failed, cached as failed")
+            ):
+                continue
+
+            processed += 1
+            cached = self._parse_release(repo, release_data, asset)
+            if cached.parse_success:
+                new_count += 1
+            elif old and old.parse_success:
+                # Retry a replacement next time without losing a usable entry.
+                continue
+            self.cache.add_release(repo, cached)
 
         # Check latest release's update_url for updates
         update_found = self._check_latest_release_update_url(repo)
@@ -268,25 +229,30 @@ class ReleaseCacheBuilder:
         return {"new_releases": new_count, "update_url_updated": update_found}
 
     def _parse_release(
-        self, repo: str, release_data: dict[str, Any]
-    ) -> Optional[CachedRelease]:
+        self, repo: str, release_data: dict[str, Any], xpi_asset: Optional[dict]
+    ) -> CachedRelease:
         """Parse a single release and return CachedRelease.
 
         Args:
             repo: Repository in "owner/name" format.
             release_data: Release data from GitHub API.
+            xpi_asset: Preferred asset, if present.
 
         Returns:
-            CachedRelease or None if no XPI found.
+            A cache entry including any parse failure.
         """
         tag = release_data.get("tag_name", "")
         published_at = release_data.get("published_at", "")
-        assets = release_data.get("assets", [])
-
-        # Find XPI asset
-        xpi_asset = self._find_xpi_asset(assets)
         if not xpi_asset:
-            return None
+            return CachedRelease(
+                tag=tag,
+                published_at=published_at,
+                xpi_asset_id=0,
+                xpi_name="",
+                xpi_download_url="",
+                parse_success=False,
+                parse_error="No XPI found",
+            )
 
         xpi_url = xpi_asset.get("browser_download_url", "")
         xpi_name = xpi_asset.get("name", "")
@@ -351,14 +317,14 @@ class ReleaseCacheBuilder:
             if asset.get("content_type") == ContentTypes.XPI:
                 return asset
 
-        # Fallback to ZIP content type
+        # Release assets often use the generic octet-stream content type.
         for asset in sorted_assets:
-            if asset.get("content_type") == ContentTypes.ZIP:
+            if asset.get("name", "").lower().endswith(".xpi"):
                 return asset
 
-        # Fallback to .xpi extension
+        # Fall back to a ZIP only if no explicit XPI is available.
         for asset in sorted_assets:
-            if asset.get("name", "").endswith(".xpi"):
+            if asset.get("content_type") == ContentTypes.ZIP:
                 return asset
 
         return None
@@ -381,60 +347,24 @@ class ReleaseCacheBuilder:
         if not latest.update_url or not latest.addon_id or not latest.addon_version:
             return False
 
-        try:
-            response = requests.get(latest.update_url, timeout=30)
-            if response.status_code != 200:
-                return False
+        result = find_update(
+            latest.update_url, latest.addon_id, latest.addon_version,
+            self.downloader, self.xpi_parser,
+        )
+        if not result:
+            return False
 
-            update_info = response.json()
-            updates = (
-                update_info.get("addons", {})
-                .get(latest.addon_id, {})
-                .get("updates", [])
-            )
-
-            # Find newer versions
-            newer_versions = [
-                u
-                for u in updates
-                if compare_versions(u.get("version", "0"), latest.addon_version) > 0
-            ]
-
-            if not newer_versions:
-                return False
-
-            owner, name = repo.split("/")
-
-            for update in newer_versions:
-                xpi_url = update.get("update_link")
-                if not xpi_url:
-                    continue
-
-                update_filename = f"{owner}#{name}+update_check_{latest.addon_version}.xpi"
-                update_path = self.downloader.download(xpi_url, update_filename)
-
-                if update_path:
-                    update_details = self.xpi_parser.parse(update_path)
-                    if update_details and update_details.id:
-                        logger.info(
-                            f"{repo}: Found update via update_url: "
-                            f"{latest.addon_version} -> {update_details.version}"
-                        )
-
-                        # Update the cached release with new info
-                        latest.addon_version = update_details.version
-                        latest.addon_name = update_details.name or latest.addon_name
-                        latest.addon_description = update_details.description or latest.addon_description
-                        latest.min_zotero_version = update_details.min_version
-                        latest.max_zotero_version = update_details.max_version
-                        latest.xpi_download_url = xpi_url
-                        latest.update_url = update_details.update_url or latest.update_url
-
-                        # Mark repo as dirty
-                        self.cache.add_release(repo, latest)
-                        return True
-
-        except Exception as e:
-            logger.debug(f"Failed to check update_url for {repo}: {e}")
-
-        return False
+        link, details = result
+        logger.info(
+            "%s: Found update via update_url: %s -> %s",
+            repo, latest.addon_version, details.version,
+        )
+        latest.addon_version = details.version
+        latest.addon_name = details.name or latest.addon_name
+        latest.addon_description = details.description or latest.addon_description
+        latest.min_zotero_version = details.min_version
+        latest.max_zotero_version = details.max_version
+        latest.xpi_download_url = link
+        latest.update_url = details.update_url or latest.update_url
+        self.cache.add_release(repo, latest)
+        return True

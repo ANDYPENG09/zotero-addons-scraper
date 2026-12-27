@@ -1,7 +1,9 @@
 """Addon data models."""
 
 from dataclasses import dataclass, field
-from typing import Any, Optional, Union
+from typing import Any, Optional
+
+from ..config.constants import ZoteroApp
 
 
 @dataclass
@@ -89,13 +91,12 @@ class AddonRelease:
         Raises:
             ValueError: If targetZoteroVersion is not valid.
         """
-        if self.targetZoteroVersion == "6":
-            return "6.*"
-        elif self.targetZoteroVersion == "7":
-            return "7.*"
-        raise ValueError(
-            f"Invalid targetZoteroVersion: {self.targetZoteroVersion}"
-        )
+        try:
+            return ZoteroApp.check_version(self.targetZoteroVersion)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid targetZoteroVersion: {self.targetZoteroVersion}"
+            ) from exc
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary, excluding None values."""
@@ -184,7 +185,7 @@ class AddonInfo:
             result["name"] = self.name
         if self.description:
             result["description"] = self.description
-        if self.stars:
+        if self.stars is not None:
             result["stars"] = self.stars
             # Backward compatibility: keep "star" field for older versions
             result["star"] = self.stars

@@ -38,3 +38,23 @@ Available tags:
 ## Usage
 1. `fork` this repository
 2. Enable actions and scheduled workflow in `Actions` page of forked repository
+
+### Local checks
+
+With Python 3.10+ and the dependencies in `requirements-dev.txt`, run these
+commands from the repository root. The tests use mocked HTTP and synthetic XPIs.
+
+```sh
+PYTHONPATH=src python -m pytest
+PYTHONPATH=src python -m zotero_scraper.tag_review --files addons/*
+```
+
+The scraper itself uses the network. `python main.py --build-cache-only` updates
+release metadata without publishing. Use `--full-rebuild` to reparse previously
+cached manifests after a parser change. To generate a local catalog from that
+cache, run `python main.py --skip-build-cache --create_release False`. This still
+fetches author and repository metadata.
+
+Publication requires `--github_repository owner/repo`. Empty catalogs and
+failed uploads return a nonzero exit code. Cleanup runs after a successful
+upload and retains the latest three generated snapshots, including the new one.

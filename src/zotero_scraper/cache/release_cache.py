@@ -2,11 +2,14 @@
 
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
+from functools import cmp_to_key
 from pathlib import Path
 from typing import Any, Optional
 
+from ..utils.files import save_json
 from ..utils.logging import get_logger
+from ..utils.version import compare_versions
 
 logger = get_logger("cache.release_cache")
 
@@ -65,8 +68,6 @@ class CachedRelease:
         Returns:
             True if compatible (any version in the X.x series works).
         """
-        from ..utils.version import compare_versions
-
         if not self.parse_success or not self.min_zotero_version:
             return False
 
@@ -76,25 +77,16 @@ class CachedRelease:
         min_ver = self.min_zotero_version.replace("*", "0")
         max_ver = (self.max_zotero_version or "999").replace("*", "999")
 
-        # Target Zotero version range: [X.0, X.999]
+        # Preserve the existing series cutoffs for Zotero 6 and 7.
         target_min = f"{zotero_version}.0"
-        target_max = f"{zotero_version}.999"
-        if zotero_version == "6":
-            target_min = f"{zotero_version}.0"
-            target_max = f"{zotero_version}.2"
-        elif zotero_version == "7":
-            target_min = f"{zotero_version}.0"
-            target_max = f"{zotero_version}.8"
-        elif zotero_version == "8":
-            target_min = f"{zotero_version}.0"
-            target_max = f"{zotero_version}.999"
+        cutoff = {"6": "2", "7": "8"}.get(zotero_version, "999")
+        target_max = f"{zotero_version}.{cutoff}"
 
-        # Check if there's overlap between [min_ver, max_ver] and [target_min, target_max]
-        # Overlap exists if: min_ver < target_max AND max_ver > target_min
-        # Use strict comparison to exclude edge cases like min=6.999 for Zotero 6
+        # The manifest maximum is inclusive. Keep the series cutoff exclusive.
         return (
-            compare_versions(min_ver, target_max) < 0
-            and compare_versions(max_ver, target_min) > 0
+            compare_versions(min_ver, max_ver) <= 0
+            and compare_versions(min_ver, target_max) < 0
+            and compare_versions(max_ver, target_min) >= 0
         )
 
 
@@ -180,23 +172,14 @@ class RepoCache:
         Returns:
             Best compatible release or None.
         """
-        compatible = [
+        compatible = (
             r for r in self.checked_releases
             if r.is_compatible_with(zotero_version)
-        ]
-
-        if not compatible:
-            return None
-
-        # Sort by addon_version descending to get highest version
-        from functools import cmp_to_key
-        from ..utils.version import compare_versions
-
-        def cmp_release(a: CachedRelease, b: CachedRelease) -> int:
-            return -compare_versions(a.addon_version or "0", b.addon_version or "0")
-
-        compatible.sort(key=cmp_to_key(cmp_release))
-        return compatible[0]
+        )
+        version_key = cmp_to_key(compare_versions)
+        return max(
+            compatible, key=lambda r: version_key(r.addon_version or "0"), default=None
+        )
 
     def get_latest_release(self) -> Optional[CachedRelease]:
         """Get the latest release by published_at.
@@ -204,16 +187,7 @@ class RepoCache:
         Returns:
             Latest release or None if no releases.
         """
-        if not self.checked_releases:
-            return None
-
-        # Sort by published_at descending
-        sorted_releases = sorted(
-            self.checked_releases,
-            key=lambda r: r.published_at,
-            reverse=True
-        )
-        return sorted_releases[0]
+        return max(self.checked_releases, key=lambda r: r.published_at or "", default=None)
 
 
 class ReleaseCache:
@@ -244,7 +218,7 @@ class ReleaseCache:
     def _filename_to_repo(self, filename: str) -> str:
         """Convert filename to repo name."""
         # owner#name.json -> owner/name
-        return filename.replace(".json", "").replace("#", "/")
+        return filename.removesuffix(".json").replace("#", "/")
 
     def _get_repo_file(self, repo: str) -> Path:
         """Get the cache file path for a repo."""
@@ -270,16 +244,8 @@ class ReleaseCache:
         if repo not in self._cache:
             return
 
-        try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_file = self._get_repo_file(repo)
-
-            with open(cache_file, "w", encoding="utf-8") as f:
-                json.dump(self._cache[repo].to_dict(), f, ensure_ascii=False, indent=2)
-
-            self._dirty.discard(repo)
-        except Exception as e:
-            logger.error(f"Failed to save cache for {repo}: {e}")
+        save_json(self._get_repo_file(repo), self._cache[repo].to_dict(), indent=2)
+        self._dirty.discard(repo)
 
     def save(self) -> None:
         """Save all dirty (modified) repos."""
@@ -317,7 +283,7 @@ class ReleaseCache:
             repo: Repository in "owner/name" format.
         """
         cache = self.get_repo_cache(repo)
-        cache.last_checked = datetime.now(UTC).isoformat()
+        cache.last_checked = datetime.now(timezone.utc).isoformat()
         self._dirty.add(repo)
 
     def get_unchecked_tags(

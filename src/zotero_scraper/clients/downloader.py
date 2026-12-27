@@ -1,12 +1,12 @@
 """XPI file downloader."""
 
-import os
 import shutil
 from pathlib import Path
 from typing import Optional
 
 from ..config.settings import CacheConfig
 from ..exceptions import DownloadError
+from ..utils.files import staged_path
 from ..utils.logging import get_logger
 from .base import BaseHTTPClient
 
@@ -58,6 +58,11 @@ class XPIDownloader(BaseHTTPClient):
         Returns:
             Path to downloaded file or None if failed.
         """
+        if (
+            not filename or filename in {".", ".."} or Path(filename).name != filename
+            or "\\" in filename
+        ):
+            raise ValueError("Expected a single XPI filename")
         runtime_path = self.runtime_dir / filename
         cache_path = self.cache_dir / filename
 
@@ -69,7 +74,8 @@ class XPIDownloader(BaseHTTPClient):
         # Check if file exists in cache
         if not force_download and cache_path.exists():
             try:
-                shutil.copy2(cache_path, runtime_path)
+                with staged_path(runtime_path) as path:
+                    shutil.copy2(cache_path, path)
                 logger.debug(f"Copied from cache: {filename}")
                 return runtime_path
             except Exception as e:
@@ -111,18 +117,19 @@ class XPIDownloader(BaseHTTPClient):
             DownloadError: If download fails.
         """
         try:
-            response = self.get(url, stream=True)
-            response.raise_for_status()
-
-            # Write to runtime directory
-            with open(runtime_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
+            with self.get(url, stream=True) as response, staged_path(runtime_path) as path:
+                response.raise_for_status()
+                with path.open("wb") as f:
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                    if not f.tell():
+                        raise DownloadError("Empty XPI download")
 
             # Copy to cache
             try:
-                shutil.copy2(runtime_path, cache_path)
+                with staged_path(cache_path) as path:
+                    shutil.copy2(runtime_path, path)
             except Exception as e:
                 logger.warning(f"Failed to cache file: {e}")
 
@@ -130,12 +137,6 @@ class XPIDownloader(BaseHTTPClient):
             return runtime_path
 
         except Exception as e:
-            # Clean up partial file
-            if runtime_path.exists():
-                try:
-                    runtime_path.unlink()
-                except Exception:
-                    pass
             raise DownloadError(f"Download failed: {url}") from e
 
     def clear_runtime(self) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -10,7 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config.tags import ADDON_TAGS, MAX_ADDON_TAGS, VALID_ADDON_TAGS, normalize_tags
+from .config.tags import (
+    ADDON_TAGS,
+    MAX_ADDON_TAGS,
+    VALID_ADDON_TAGS,
+    normalize_tags,
+    repo_from_filename,
+)
 from .utils.logging import get_logger, setup_logging
 
 logger = get_logger("tag_review")
@@ -29,6 +36,8 @@ class AddonConfigEntry:
     @classmethod
     def load(cls, path: Path) -> AddonConfigEntry:
         """Load an addon config file."""
+        if path.is_symlink():
+            raise ValueError("Addon config must be a regular file")
         text = path.read_text(encoding="utf-8").strip()
         return cls.from_text(path, text)
 
@@ -45,12 +54,14 @@ class AddonConfigEntry:
                 raise ValueError("Addon config must be a JSON object")
             data = parsed
 
-        repo = path.name.replace("@", "/", 1)
+        repo = repo_from_filename(path.name)
         tags = data.get("tags", [])
         if tags is None:
             tags = []
         if not isinstance(tags, list):
             raise ValueError("'tags' must be a JSON array when present")
+        if not all(isinstance(tag, str) for tag in tags):
+            raise ValueError("All tags must be strings")
 
         return cls(path=path, repo=repo, data=data, tags=list(tags))
 
@@ -152,11 +163,6 @@ class AddonTagReviewer:
         if not entry.tags:
             return messages
 
-        non_string_tags = [tag for tag in entry.tags if not isinstance(tag, str)]
-        if non_string_tags:
-            messages.append("All tags must be strings")
-            return messages
-
         if len(entry.tags) != len(set(entry.tags)):
             messages.append("Duplicate tags are not allowed")
 
@@ -236,7 +242,7 @@ class GitHubPullRequestClient:
         """Fetch a changed file's PR-head content through its raw URL."""
         raw_url = file_info.get("raw_url")
         if not raw_url:
-            return ""
+            raise ValueError("Missing raw URL for changed addon file")
         response = self.session.get(raw_url, timeout=30)
         response.raise_for_status()
         return response.text
@@ -424,7 +430,8 @@ def _parse_json_object(text: str) -> dict[str, Any]:
 
 def _table_cell(text: str) -> str:
     """Escape simple markdown table cell content."""
-    return text.replace("\n", " ").replace("|", "\\|")
+    text = html.escape(" ".join(text.splitlines()), quote=False)
+    return re.sub(r"([\\|`*\[\]_])", r"\\\1", text).replace("@", "&#64;")
 
 
 def parse_args() -> argparse.Namespace:
@@ -512,11 +519,15 @@ def render_summary(
     lines = ["## Addon tag review", ""]
     lines.append("| File | Status | Tags |")
     lines.append("| --- | --- | --- |")
+    errors = []
     for result in results:
-        tags = ", ".join(result.current_tags) or "-"
-        lines.append(f"| `{result.path}` | {result.status} | {tags} |")
+        tags = _table_cell(", ".join(result.current_tags)) or "-"
+        path = " ".join(str(result.path).splitlines()).replace("`", "'").replace("|", "\\|")
+        lines.append(f"| `{path}` | {result.status} | {tags} |")
         for message in result.messages:
-            lines.append(f"- `{result.path}`: {message}")
+            errors.append(f"- `{path}`: {_table_cell(message)}")
+    if errors:
+        lines.extend(["", *errors])
     lines.append("")
     lines.append("Allowed tags: " + ", ".join(f"`{tag}`" for tag in ADDON_TAGS))
     lines.append("")
@@ -588,11 +599,21 @@ def _review_pull_request(
 
     for file_info in files:
         path = Path(file_info["filename"])
-        text = github.fetch_pr_file_text(file_info)
+        try:
+            text = github.fetch_pr_file_text(file_info)
+        except Exception as exc:
+            results.append(FileReviewResult(
+                path=path,
+                repo=path.name.replace("@", "/", 1),
+                status="failed",
+                current_tags=[],
+                messages=[f"Could not read addon config ({type(exc).__name__})"],
+            ))
+            continue
         result = reviewer.review_text(path, text)
         results.append(result)
 
-        if args.ai_review:
+        if args.ai_review and result.ok:
             if not suggester:
                 suggestions.append(
                     TagSuggestion(
@@ -623,7 +644,7 @@ def _review_pull_request(
                         suggested_tags=[],
                         confidence="low",
                         reason="AI tag suggestion failed.",
-                        error=str(exc),
+                        error=type(exc).__name__,
                     )
                 )
 

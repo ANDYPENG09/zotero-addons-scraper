@@ -43,11 +43,6 @@ class PublisherService:
         owner = self.config.owner
         repo = self.config.repo_name
 
-        # Clean up old releases and tags
-        logger.info("Cleaning up old releases and tags...")
-        self.github.delete_old_releases(owner, repo, keep_count=2)
-        self.github.delete_old_tags(owner, repo, keep_count=2)
-
         # Create new release
         logger.info("Creating new release...")
         release_id = self.github.create_release(owner, repo)
@@ -67,6 +62,10 @@ class PublisherService:
 
         if success:
             logger.info("Published successfully")
+            # Retain the new release and the same two previous snapshots.
+            removed = self.github.delete_old_releases(owner, repo, keep_count=3)
+            if removed:
+                self.github.delete_old_tags(owner, repo, keep_count=3, eligible=removed)
         else:
             logger.error("Failed to upload release asset")
 

@@ -52,31 +52,26 @@ jobs:
       run: |
         pip install -r requirements.txt
 
-    - name: Determine changed addon files
-      id: changed_addons
-      if: github.event_name == 'push'
-      shell: bash
-      run: |
-        before_sha="${{ github.event.before }}"
-        if [ -z "$before_sha" ] || [ "$before_sha" = "0000000000000000000000000000000000000000" ]; then
-          files=$(git diff-tree --no-commit-id --name-only -r "${{ github.sha }}" -- addons || true)
-        else
-          files=$(git diff --name-only --diff-filter=AM "$before_sha" "${{ github.sha }}" -- addons || true)
-        fi
-
-        {
-          echo "changed_addons<<EOF"
-          echo "$files"
-          echo "EOF"
-        } >> "$GITHUB_OUTPUT"
-
     - name: Validate changed addon tags
-      if: github.event_name == 'push' && steps.changed_addons.outputs.changed_addons != ''
+      if: github.event_name == 'push'
       shell: bash
       env:
         PYTHONPATH: src
+        BEFORE_SHA: ${{ github.event.before }}
+        AFTER_SHA: ${{ github.sha }}
       run: |
-        mapfile -t files < <(printf '%s\n' "${{ steps.changed_addons.outputs.changed_addons }}" | sed '/^$/d')
+        changed="$RUNNER_TEMP/changed-addons"
+        if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+          git ls-files -z -- addons > "$changed"
+        else
+          git diff --name-only -z --diff-filter=AMR "$BEFORE_SHA" "$AFTER_SHA" -- addons > "$changed"
+        fi
+
+        # Keep filenames as data, including spaces, quotes and newlines.
+        files=()
+        while IFS= read -r -d '' file; do
+          files+=("$file")
+        done < "$changed"
         if [ "${#files[@]}" -eq 0 ]; then
           echo "No addon files changed"
           exit 0

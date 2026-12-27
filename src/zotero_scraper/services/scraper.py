@@ -2,7 +2,6 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 from typing import Any, Optional
 
 from ..clients.downloader import XPIDownloader
@@ -10,11 +9,13 @@ from ..clients.github import GitHubClient, ReleaseAsset
 from ..config.constants import ContentTypes, XPIProxy
 from ..config.settings import ScraperConfig
 from ..models.addon import AddonInfo, AddonRelease, Author, XpiDownloadUrls
+from ..models.xpi import XpiDetail
 from ..parsers.xpi_parser import XPIParser
+from ..utils.files import save_json
 from ..utils.logging import get_logger
-from ..utils.version import compare_versions
 from .fallback import FallbackService
 from .publisher import PublisherService
+from .updates import find_update
 
 logger = get_logger("services.scraper")
 
@@ -228,10 +229,10 @@ class AddonScraper:
             release.maxZoteroVersion = details.max_version
 
             # Check for updates via update_url
-            self._check_for_updates(plugin, release, details, priority_sources)
+            updated = self._check_for_updates(release, details, priority_sources)
 
             # Validate compatibility
-            if not details.check_compatible(release.zotero_check_version):
+            if not updated and not details.check_compatible(release.zotero_check_version):
                 return {"valid": False}
 
             # Report if version info is missing
@@ -271,6 +272,10 @@ class AddonScraper:
             if asset.content_type == ContentTypes.XPI:
                 return asset
 
+        for asset in sorted_assets:
+            if asset.name.lower().endswith(".xpi"):
+                return asset
+
         # Fallback to ZIP content type
         for asset in sorted_assets:
             if asset.content_type == ContentTypes.ZIP:
@@ -280,79 +285,33 @@ class AddonScraper:
 
     def _check_for_updates(
         self,
-        plugin: AddonInfo,
         release: AddonRelease,
-        details: Any,
+        details: XpiDetail,
         priority_sources: list[str],
-    ) -> None:
-        """Check for updates via update_url."""
+    ) -> bool:
+        """Apply a compatible update, if available."""
         if not details.update_url or not details.id or not details.version:
-            return
+            return False
 
-        try:
-            import requests
+        result = find_update(
+            details.update_url, details.id, details.version,
+            self.downloader, self.xpi_parser, priority_sources,
+            release.zotero_check_version,
+        )
+        if not result:
+            return False
 
-            response = requests.get(details.update_url, timeout=30)
-            if response.status_code != 200:
-                return
-
-            update_info = response.json()
-            updates = (
-                update_info.get("addons", {})
-                .get(details.id, {})
-                .get("updates", [])
-            )
-
-            # Find newer versions
-            newer_versions = [
-                u
-                for u in updates
-                if compare_versions(u.get("version", "0"), details.version) > 0
-            ]
-
-            for update in newer_versions:
-                xpi_url = update.get("update_link")
-                if not xpi_url:
-                    continue
-
-                update_filename = (
-                    f"{plugin.owner}#{plugin.repository}+update{details.version}.xpi"
-                )
-                update_path = self.downloader.download(xpi_url, update_filename)
-
-                if update_path:
-                    update_details = self.xpi_parser.parse(
-                        update_path, priority_sources
-                    )
-                    if (
-                        update_details
-                        and update_details.id
-                        and update_details.check_compatible(
-                            release.zotero_check_version
-                        )
-                    ):
-                        # Update release with newer version
-                        if update_details.id:
-                            release.id = update_details.id
-                        if update_details.name:
-                            release.name = update_details.name
-                        if update_details.version:
-                            release.xpiVersion = update_details.version
-                        if update_details.description:
-                            release.description = update_details.description
-                        release.minZoteroVersion = update_details.min_version
-                        release.maxZoteroVersion = update_details.max_version
-                        release.xpiDownloadUrl = XpiDownloadUrls(github=xpi_url)
-                        break
-
-        except Exception as e:
-            logger.debug(f"Failed to check updates for {plugin.repo}: {e}")
+        link, update = result
+        release.name = update.name or release.name
+        release.xpiVersion = update.version
+        release.description = update.description or release.description
+        release.minZoteroVersion = update.min_version
+        release.maxZoteroVersion = update.max_version
+        release.xpiDownloadUrl = XpiDownloadUrls(github=link)
+        return True
 
     def _save_output(self, data: list[dict[str, Any]]) -> None:
         """Save output to file."""
-        self.config.output_file.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(self.config.output_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
+        save_json(self.config.output_file, data)
 
         logger.info(f"Saved {len(data)} addons to {self.config.output_file}")
